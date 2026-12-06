@@ -24,7 +24,7 @@ use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 use utoipa::ToSchema;
 
-use crate::chat::{ReasoningEffortRequest, admitted, collect, ended_without_outcome};
+use crate::chat::{ReasoningEffortRequest, admitted, collect, ended_without_outcome, is_visible};
 use crate::error::{ApiError, ServingError, insert_retry_after};
 use crate::sampling::{SamplingRequest, sampling};
 use crate::source::{GenerationEvent, GenerationStream};
@@ -158,6 +158,11 @@ mod schema {
             #[serde(rename = "signature")]
             _signature: Option<String>,
         },
+        RedactedThinking {
+            #[serde(default)]
+            #[serde(rename = "data")]
+            _data: String,
+        },
         Image {
             source: ImageSource,
             #[serde(default)]
@@ -255,7 +260,9 @@ mod schema {
     #[serde(tag = "type", rename_all = "snake_case")]
     pub enum Thinking {
         /// Enables reasoning with a hard reasoning-token budget.
-        Enabled { budget_tokens: u32 },
+        Enabled {
+            budget_tokens: u32,
+        },
         Adaptive,
         Disabled,
     }
@@ -645,9 +652,9 @@ impl UserContentBlock {
                 tool_use_id,
                 content,
             }),
-            ContentBlock::Thinking { .. } | ContentBlock::ToolUse { .. } => {
-                Err(ApiError::invalid(invalid_message))
-            }
+            ContentBlock::Thinking { .. }
+            | ContentBlock::RedactedThinking { .. }
+            | ContentBlock::ToolUse { .. } => Err(ApiError::invalid(invalid_message)),
         }
     }
 }
@@ -679,8 +686,19 @@ fn assistant_content(content: Content) -> Result<AssistantContent, ApiError> {
     let mut ids = BTreeSet::new();
     for block in blocks(content) {
         match block {
-            ContentBlock::Text { text: value, .. } => text.push(value),
-            ContentBlock::Thinking { thinking, .. } => reasoning.push(thinking),
+            ContentBlock::Text { text: value, .. } => {
+                if !value.is_empty() {
+                    text.push(value);
+                }
+            }
+            ContentBlock::Thinking { thinking, .. } => {
+                if is_visible(&thinking) {
+                    reasoning.push(thinking);
+                }
+            }
+            // Opaque to the local runtime: empty, whitespace, or encrypted, it
+            // cannot become model context.
+            ContentBlock::RedactedThinking { .. } => {}
             ContentBlock::ToolUse {
                 id, name, input, ..
             } => {
@@ -809,7 +827,7 @@ impl From<TokenUsage> for UsageResponse {
 
 pub fn message(id: &str, model: &str, output: &Output, completion: &Completion) -> MessageResponse {
     let mut content = Vec::new();
-    if let Some(reasoning) = &output.reasoning {
+    if let Some(reasoning) = output.reasoning.as_ref().filter(|text| is_visible(text)) {
         content.push(ResponseContentBlock::Thinking {
             thinking: reasoning.clone(),
             signature: LOCAL_THINKING_SIGNATURE,
@@ -893,8 +911,13 @@ struct StreamMessage {
 #[derive(Debug, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum StreamContentBlock {
-    Thinking { thinking: String, signature: String },
-    Text { text: String },
+    Thinking {
+        thinking: String,
+        signature: String,
+    },
+    Text {
+        text: String,
+    },
     ToolUse {
         id: String,
         name: String,
@@ -1014,6 +1037,7 @@ impl StreamProjector {
             OutputEvent::ReasoningDelta(thinking) => {
                 let index = match self.block_index(OpenBlock::Thinking) {
                     Some(index) => index,
+                    None if !is_visible(&thinking) => return Ok(()),
                     None => {
                         self.begin_block(
                             OpenBlock::Thinking,
@@ -1025,6 +1049,9 @@ impl StreamProjector {
                         .await?
                     }
                 };
+                if thinking.is_empty() {
+                    return Ok(());
+                }
                 self.delta(index, StreamDelta::ThinkingDelta { thinking })
                     .await?;
             }

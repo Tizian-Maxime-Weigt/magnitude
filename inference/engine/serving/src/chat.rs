@@ -58,9 +58,10 @@ const fn one() -> u32 {
 
 pub use schema::{
     AllowedToolRequest, AllowedToolsChoiceRequest, AllowedToolsModeRequest, AllowedToolsRequest,
-    AllowedToolsType, ApplyTemplateRequest, ApplyTemplateResponse, ChatCompletionChoice,
-    ChatCompletionChunk, ChatCompletionMessage, ChatCompletionProgress, ChatCompletionRequest,
-    ChatCompletionResponse, ChatContentPartRequest, ChatContentRequest, ChatMessageRequest,
+    AllowedToolsType, ApplyTemplateRequest, ApplyTemplateResponse, ChatAssistantContentPartRequest,
+    ChatAssistantContentRequest, ChatCompletionChoice, ChatCompletionChunk, ChatCompletionMessage,
+    ChatCompletionProgress, ChatCompletionRequest, ChatCompletionResponse, ChatContentPartRequest,
+    ChatContentRequest, ChatMessageRequest, ChatTextContentRequest, ChatTextPartRequest,
     ChatToolCallRequest, ChatToolRequest, ChunkChoice, ChunkDelta, ChunkFunctionDelta,
     ChunkToolCall, CompletionFunctionCall, CompletionToolCall, CountResponse,
     FunctionDefinitionRequest, FunctionNameRequest, FunctionToolChoiceRequest, FunctionType,
@@ -200,17 +201,17 @@ mod schema {
     #[serde(tag = "role", rename_all = "lowercase")]
     pub enum ChatMessageRequest {
         System {
-            content: String,
+            content: ChatTextContentRequest,
         },
         Developer {
-            content: String,
+            content: ChatTextContentRequest,
         },
         User {
             content: ChatContentRequest,
         },
         Assistant {
             #[schema(nullable = true)]
-            content: Option<String>,
+            content: Option<ChatAssistantContentRequest>,
             #[serde(default)]
             #[schema(nullable = false)]
             reasoning_content: Option<String>,
@@ -224,6 +225,37 @@ mod schema {
             #[allow(dead_code)]
             name: Option<String>,
         },
+    }
+
+    /// String or array of text parts, the OpenAI Chat Completions form for
+    /// system and developer `content`.
+    #[derive(Debug, Deserialize, ToSchema)]
+    #[serde(untagged)]
+    pub enum ChatTextContentRequest {
+        Text(String),
+        Parts(Vec<ChatTextPartRequest>),
+    }
+
+    #[derive(Debug, Deserialize, ToSchema)]
+    #[serde(tag = "type", rename_all = "snake_case")]
+    pub enum ChatTextPartRequest {
+        Text { text: String },
+    }
+
+    /// String or array of text / refusal parts. Assistant `content` may also be
+    /// null; that is `Option` on the message, not a variant here.
+    #[derive(Debug, Deserialize, ToSchema)]
+    #[serde(untagged)]
+    pub enum ChatAssistantContentRequest {
+        Text(String),
+        Parts(Vec<ChatAssistantContentPartRequest>),
+    }
+
+    #[derive(Debug, Deserialize, ToSchema)]
+    #[serde(tag = "type", rename_all = "snake_case")]
+    pub enum ChatAssistantContentPartRequest {
+        Text { text: String },
+        Refusal { refusal: String },
     }
 
     #[derive(Debug, Deserialize, ToSchema)]
@@ -761,7 +793,7 @@ pub(crate) fn chat_completion_response(
             message: ChatCompletionMessage {
                 role: "assistant",
                 content: output.text,
-                reasoning_content: output.reasoning,
+                reasoning_content: output.reasoning.filter(|text| is_visible(text)),
                 tool_calls,
             },
             finish_reason: chat_finish_reason(&completion.termination).to_owned(),
@@ -836,10 +868,11 @@ pub(crate) fn output_delta(event: OutputEvent) -> Result<Option<ChunkDelta>, Ser
             content: Some(Some(text)),
             ..ChunkDelta::default()
         },
-        OutputEvent::ReasoningDelta(text) => ChunkDelta {
+        OutputEvent::ReasoningDelta(text) if is_visible(&text) => ChunkDelta {
             reasoning_content: Some(text),
             ..ChunkDelta::default()
         },
+        OutputEvent::ReasoningDelta(_) => return Ok(None),
         OutputEvent::ToolCallStarted { index: call, id, name } => ChunkDelta {
             tool_calls: Some(vec![ChunkToolCall {
                 index: index(call)?,
@@ -1145,13 +1178,37 @@ pub(crate) fn finalize_request(
 fn take_leading_instruction(messages: &mut VecDeque<ChatMessageRequest>) -> Option<String> {
     match messages.pop_front()? {
         ChatMessageRequest::System { content } | ChatMessageRequest::Developer { content } => {
-            Some(content)
+            Some(instruction_text(content))
         }
         other => {
             messages.push_front(other);
             None
         }
     }
+}
+
+fn instruction_text(content: ChatTextContentRequest) -> String {
+    match content {
+        ChatTextContentRequest::Text(text) => text,
+        ChatTextContentRequest::Parts(parts) => parts
+            .into_iter()
+            .map(|ChatTextPartRequest::Text { text }| text)
+            .collect(),
+    }
+}
+
+fn assistant_text(content: Option<ChatAssistantContentRequest>) -> Option<String> {
+    let text = match content? {
+        ChatAssistantContentRequest::Text(text) => text,
+        ChatAssistantContentRequest::Parts(parts) => parts
+            .into_iter()
+            .map(|part| match part {
+                ChatAssistantContentPartRequest::Text { text } => text,
+                ChatAssistantContentPartRequest::Refusal { refusal } => refusal,
+            })
+            .collect(),
+    };
+    (!text.is_empty()).then_some(text)
 }
 
 fn take_tool_result(
@@ -1200,8 +1257,8 @@ fn chat_context(messages: Vec<ChatMessageRequest>) -> Result<Conversation, ApiEr
                 reasoning_content,
                 tool_calls,
             } => {
-                let reasoning = reasoning_content.filter(|value| !value.is_empty());
-                let text = content.filter(|value| !value.is_empty());
+                let reasoning = reasoning_content.filter(|text| is_visible(text));
+                let text = assistant_text(content);
                 // An assistant turn with nothing in it (a client's record of a
                 // step that failed before any output) contributes nothing.
                 if text.is_none() && reasoning.is_none() && tool_calls.is_empty() {
@@ -1572,6 +1629,12 @@ pub(crate) fn require_non_empty(value: &str, field: &str) -> Result<(), ApiError
     } else {
         Ok(())
     }
+}
+
+/// Empty and whitespace-only strings are not reasoning: protocol history that
+/// carries them is ignored, and they are not emitted on the way out.
+pub(crate) fn is_visible(value: &str) -> bool {
+    !value.trim().is_empty()
 }
 
 #[utoipa::path(post, path = "/v1/chat/completions", operation_id = "createChatCompletion", tag = "chat",
