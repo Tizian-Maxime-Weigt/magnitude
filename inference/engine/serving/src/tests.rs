@@ -605,6 +605,14 @@ fn compatibility_requests_keep_known_shapes_strict() {
         "stream_options": {"include_usage": "yes"}
     }))
     .is_err());
+    assert!(serde_json::from_value::<ChatCompletionRequest>(json!({
+        "model": "test-model",
+        "messages": [{
+            "role": "system",
+            "content": [{ "type": "image_url", "image_url": { "url": "data:image/png;base64,AA==" } }]
+        }]
+    }))
+    .is_err());
 }
 
 #[test]
@@ -784,6 +792,83 @@ fn chat_combines_leading_system_and_developer_instructions() {
         request.input.conversation.system(),
         Some("system\ndeveloper")
     );
+}
+
+// OpenAI Chat Completions allows system, developer and assistant `content` to
+// be a string or an array of text parts. Clients such as Zed send the array
+// form; it must match the string form.
+#[test]
+fn chat_accepts_array_text_content_for_system_developer_and_assistant() {
+    let string = chat_request(json!({
+        "model": "test-model",
+        "messages": [
+            { "role": "system", "content": "be brief" },
+            { "role": "developer", "content": "stay kind" },
+            { "role": "user", "content": "hi" },
+            { "role": "assistant", "content": "hey" },
+            { "role": "user", "content": "ok" }
+        ]
+    }))
+    .unwrap();
+    let array = chat_request(json!({
+        "model": "test-model",
+        "messages": [
+            { "role": "system", "content": [{ "type": "text", "text": "be brief" }] },
+            { "role": "developer", "content": [{ "type": "text", "text": "stay kind" }] },
+            { "role": "user", "content": "hi" },
+            { "role": "assistant", "content": [{ "type": "text", "text": "hey" }] },
+            { "role": "user", "content": "ok" }
+        ]
+    }))
+    .unwrap();
+    assert_eq!(string.input.conversation, array.input.conversation);
+    assert_eq!(
+        string.input.conversation.system(),
+        Some("be brief\nstay kind")
+    );
+    assert_eq!(assistant(&array, 1).text.as_deref(), Some("hey"));
+}
+
+#[test]
+fn chat_concatenates_instruction_and_assistant_text_parts() {
+    let request = chat_request(json!({
+        "model": "test-model",
+        "messages": [
+            {
+                "role": "system",
+                "content": [
+                    { "type": "text", "text": "be " },
+                    { "type": "text", "text": "brief" }
+                ]
+            },
+            { "role": "user", "content": "hi" },
+            {
+                "role": "assistant",
+                "content": [
+                    { "type": "text", "text": "he" },
+                    { "type": "text", "text": "y" }
+                ]
+            },
+            { "role": "user", "content": "ok" }
+        ]
+    }))
+    .unwrap();
+    assert_eq!(request.input.conversation.system(), Some("be brief"));
+    assert_eq!(assistant(&request, 1).text.as_deref(), Some("hey"));
+}
+
+#[test]
+fn chat_accepts_assistant_refusal_parts_as_text() {
+    let request = chat_request(json!({
+        "model": "test-model",
+        "messages": [
+            { "role": "user", "content": "hi" },
+            { "role": "assistant", "content": [{ "type": "refusal", "refusal": "no" }] },
+            { "role": "user", "content": "ok" }
+        ]
+    }))
+    .unwrap();
+    assert_eq!(assistant(&request, 1).text.as_deref(), Some("no"));
 }
 
 fn responses_request(value: Value) -> Result<GenerationRequest, crate::ApiError> {
@@ -1238,6 +1323,67 @@ fn empty_assistant_turns_replay_as_nothing() {
         .all(|entry| matches!(entry, Entry::User(_))));
 }
 
+// The model may emit an empty thinking block (Qwen with reasoning on). Clients
+// echo it on the next turn; rejecting it is a 400 on the server's own output.
+#[test]
+fn anthropic_ignores_empty_and_whitespace_thinking_in_assistant_history() {
+    for thinking in ["", "  \n", "\t"] {
+        let request = anthropic_request(json!({
+            "model": "test-model",
+            "max_tokens": 30,
+            "messages": [
+                { "role": "user", "content": "hi" },
+                { "role": "assistant", "content": [
+                    { "type": "thinking", "thinking": thinking, "signature": "magnitude-local-v1" },
+                    { "type": "text", "text": "hey" }
+                ] },
+                { "role": "user", "content": "ok" }
+            ]
+        }))
+        .unwrap();
+        assert_eq!(assistant(&request, 1).text.as_deref(), Some("hey"));
+        assert!(assistant(&request, 1).reasoning.is_none());
+    }
+}
+
+#[test]
+fn anthropic_ignores_redacted_thinking_in_assistant_history() {
+    let request = anthropic_request(json!({
+        "model": "test-model",
+        "max_tokens": 30,
+        "messages": [
+            { "role": "user", "content": "hi" },
+            { "role": "assistant", "content": [
+                { "type": "redacted_thinking", "data": "" },
+                { "type": "redacted_thinking", "data": "  " },
+                { "type": "redacted_thinking", "data": "opaque" },
+                { "type": "text", "text": "hey" }
+            ] },
+            { "role": "user", "content": "ok" }
+        ]
+    }))
+    .unwrap();
+    assert_eq!(assistant(&request, 1).text.as_deref(), Some("hey"));
+    assert!(assistant(&request, 1).reasoning.is_none());
+}
+
+#[test]
+fn chat_ignores_empty_and_whitespace_reasoning_content_in_history() {
+    for reasoning in [json!(""), json!("  \n")] {
+        let request = chat_request(json!({
+            "model": "test-model",
+            "messages": [
+                { "role": "user", "content": "hi" },
+                { "role": "assistant", "content": "hey", "reasoning_content": reasoning },
+                { "role": "user", "content": "ok" }
+            ]
+        }))
+        .unwrap();
+        assert_eq!(assistant(&request, 1).text.as_deref(), Some("hey"));
+        assert!(assistant(&request, 1).reasoning.is_none());
+    }
+}
+
 #[test]
 fn empty_canonical_output_uses_each_protocols_native_empty_shape() {
     let output = magnitude_chat::output::Output::default();
@@ -1275,6 +1421,40 @@ fn empty_canonical_output_uses_each_protocols_native_empty_shape() {
         serde_json::to_value(anthropic::message("msg_test", "test-model", &output, &completion))
             .unwrap();
     assert_eq!(anthropic["content"], json!([]));
+}
+
+#[test]
+fn blank_reasoning_is_omitted_from_protocol_output() {
+    let completion = Completion {
+        usage: TokenUsage::default(),
+        termination: Termination::Natural,
+        timings: GenerationTimings::default(),
+    };
+    for reasoning in [None, Some(String::new()), Some("  \n".into())] {
+        let output = magnitude_chat::output::Output {
+            reasoning,
+            text: Some("hey".into()),
+            tool_calls: Vec::new(),
+        };
+        let anthropic = serde_json::to_value(anthropic::message(
+            "msg_test",
+            "test-model",
+            &output,
+            &completion,
+        ))
+        .unwrap();
+        assert_eq!(anthropic["content"], json!([{ "type": "text", "text": "hey" }]));
+        let chat = serde_json::to_value(crate::chat::chat_completion_response(
+            "chatcmpl_test".into(),
+            1,
+            "test-model".into(),
+            output,
+            &completion,
+        ))
+        .unwrap();
+        assert_eq!(chat["choices"][0]["message"]["content"], "hey");
+        assert!(chat["choices"][0]["message"].get("reasoning_content").is_none());
+    }
 }
 
 #[test]
@@ -2382,6 +2562,73 @@ async fn anthropic_stream_follows_message_and_content_block_lifecycle() {
     assert!(body.contains("\"signature_delta\""));
     assert!(body.contains("\"input_json_delta\""));
     assert!(body.contains("\"stop_reason\":\"tool_use\""));
+}
+
+#[tokio::test]
+async fn chat_completions_accepts_array_text_content_on_system_and_assistant() {
+    let (status, _) = post_chat(
+        Scripted::new(Script::text("ok")),
+        json!({
+            "model": "test-model",
+            "max_tokens": 5,
+            "messages": [
+                { "role": "system", "content": [{ "type": "text", "text": "be brief" }] },
+                { "role": "user", "content": "hi" },
+                { "role": "assistant", "content": [{ "type": "text", "text": "hey" }] },
+                { "role": "user", "content": "ok" }
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn anthropic_messages_accepts_empty_thinking_in_assistant_history() {
+    let reply = send(
+        app(Scripted::new(Script::text("ok"))),
+        "/anthropic/v1/messages",
+        ANTHROPIC,
+        json!({
+            "model": "test-model",
+            "max_tokens": 30,
+            "messages": [
+                { "role": "user", "content": "hi" },
+                { "role": "assistant", "content": [
+                    { "type": "thinking", "thinking": "", "signature": "magnitude-local-v1" },
+                    { "type": "text", "text": "hey" }
+                ] },
+                { "role": "user", "content": "ok" }
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn anthropic_stream_omits_empty_thinking_blocks() {
+    let reply = send(
+        app(Scripted::new(Script::output(vec![
+            OutputEvent::ReasoningDelta(String::new()),
+            OutputEvent::ReasoningDelta("  \n".into()),
+            OutputEvent::TextDelta("hey".into()),
+        ]))),
+        "/anthropic/v1/messages",
+        ANTHROPIC,
+        json!({
+            "model": "test-model",
+            "max_tokens": 32,
+            "stream": true,
+            "messages": [{ "role": "user", "content": "hi" }]
+        }),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::OK);
+    assert!(!reply.body.contains("\"thinking_delta\""));
+    assert!(!reply.body.contains("\"signature_delta\""));
+    assert!(reply.body.contains("\"text_delta\""));
+    assert!(reply.body.contains("\"hey\""));
 }
 
 fn cache_hit() -> Scripted {
