@@ -1368,6 +1368,29 @@ fn anthropic_ignores_redacted_thinking_in_assistant_history() {
 }
 
 #[test]
+fn responses_ignores_blank_reasoning_in_history() {
+    for summary in ["", "  \n"] {
+        let request = responses_request(json!({
+            "model": "test-model",
+            "input": [
+                { "role": "user", "content": "hi" },
+                { "type": "reasoning", "id": "rs_1", "summary": [
+                    { "type": "summary_text", "text": summary }
+                ] },
+                { "role": "user", "content": "ok" }
+            ]
+        }))
+        .unwrap();
+        assert!(request
+            .input
+            .conversation
+            .entries()
+            .iter()
+            .all(|entry| matches!(entry, Entry::User(_))));
+    }
+}
+
+#[test]
 fn chat_ignores_empty_and_whitespace_reasoning_content_in_history() {
     for reasoning in [json!(""), json!("  \n")] {
         let request = chat_request(json!({
@@ -1448,12 +1471,34 @@ fn blank_reasoning_is_omitted_from_protocol_output() {
             "chatcmpl_test".into(),
             1,
             "test-model".into(),
-            output,
+            output.clone(),
             &completion,
         ))
         .unwrap();
         assert_eq!(chat["choices"][0]["message"]["content"], "hey");
         assert!(chat["choices"][0]["message"].get("reasoning_content").is_none());
+        let projection = responses::adapt(
+            serde_json::from_value(json!({ "model": "test-model", "input": "hi" })).unwrap(),
+        )
+        .unwrap()
+        .projection;
+        let responses = serde_json::to_value(responses::from_result(
+            "resp_test",
+            1,
+            "test-model",
+            &projection,
+            &output,
+            &completion,
+        ))
+        .unwrap();
+        assert_eq!(
+            responses["output"],
+            json!([{
+                "type": "message", "id": "msg_test", "status": "completed",
+                "role": "assistant",
+                "content": [{ "type": "output_text", "text": "hey", "annotations": [] }]
+            }])
+        );
     }
 }
 
@@ -2604,6 +2649,57 @@ async fn anthropic_messages_accepts_empty_thinking_in_assistant_history() {
     )
     .await;
     assert_eq!(reply.status, StatusCode::OK);
+}
+
+// Whitespace inside reasoning is content: a blank line between two steps must
+// survive the stream exactly as it survives the non-streaming response.
+#[tokio::test]
+async fn chat_stream_keeps_whitespace_inside_reasoning_but_never_opens_a_blank_one() {
+    let mut request = minimal_request();
+    request["stream_options"] = json!({ "include_usage": true });
+    let (status, body) = post_chat(
+        Scripted::new(Script::output(vec![
+            OutputEvent::ReasoningDelta("  \n".into()),
+            OutputEvent::ReasoningDelta("Step 1.".into()),
+            OutputEvent::ReasoningDelta("\n\n".into()),
+            OutputEvent::ReasoningDelta("Step 2.".into()),
+            OutputEvent::TextDelta("done".into()),
+        ])),
+        request,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let reasoning = stream_json(&body)
+        .iter()
+        .filter_map(|chunk| chunk["choices"][0]["delta"]["reasoning_content"].as_str())
+        .collect::<String>();
+    assert_eq!(reasoning, "Step 1.\n\nStep 2.");
+}
+
+#[tokio::test]
+async fn responses_stream_never_opens_a_blank_reasoning_item() {
+    let reply = send(
+        app(Scripted::new(Script::output(vec![
+            OutputEvent::ReasoningDelta(String::new()),
+            OutputEvent::ReasoningDelta("  \n".into()),
+            OutputEvent::TextDelta("hey".into()),
+        ]))),
+        "/v1/responses",
+        &[],
+        json!({ "model": "test-model", "input": "hi", "stream": true }),
+    )
+    .await;
+    let events = stream_json(&reply.body);
+    let kinds = events
+        .iter()
+        .map(|event| event["type"].as_str().unwrap().to_owned())
+        .collect::<Vec<_>>();
+    assert!(!kinds.iter().any(|kind| kind.starts_with("response.reasoning")));
+    let items = events.last().unwrap()["response"]["output"].as_array().unwrap().clone();
+    assert_eq!(
+        items.iter().map(|item| item["type"].clone()).collect::<Vec<_>>(),
+        [json!("message")]
+    );
 }
 
 #[tokio::test]
