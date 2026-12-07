@@ -37,7 +37,7 @@ use utoipa::{PartialSchema, ToSchema};
 
 use crate::chat::{
     ChatCompletionProgress, ReasoningEffortRequest, admitted, collect, ended_without_outcome,
-    progress_value,
+    is_visible, progress_value,
 };
 use crate::error::{ApiError, ApiErrorBody, ErrorResponse, ServingError};
 use crate::sampling::{SamplingRequest, sampling};
@@ -496,7 +496,11 @@ pub fn from_result(
 ) -> ResponseObject {
     let suffix = response_suffix(id);
     let mut items = Vec::new();
-    if let Some(reasoning) = &output.reasoning {
+    if let Some(reasoning) = output
+        .reasoning
+        .as_ref()
+        .filter(|text| is_visible(text))
+    {
         items.push(reasoning_item(
             format!("rs_{suffix}"),
             "completed",
@@ -728,6 +732,7 @@ impl StreamProjector {
                         reasoning.text.push_str(&text);
                         reasoning.output_index
                     }
+                    None if !is_visible(&text) => return Ok(()),
                     None => {
                         let output_index = self.next_output_index();
                         self.reasoning = Some(ProjectedText {
@@ -1415,7 +1420,7 @@ fn context(instructions: Option<String>, input: ResponseInput) -> Result<Convers
             },
             ResponseInputItem::Reasoning(reasoning) => {
                 let text = reasoning_input_text(reasoning);
-                if !text.is_empty() {
+                if is_visible(&text) {
                     pending_reasoning.push(text);
                 }
             }

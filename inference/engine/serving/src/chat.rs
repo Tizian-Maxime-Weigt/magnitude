@@ -852,7 +852,26 @@ pub(crate) fn progress_value(progress: Progress) -> ChatCompletionProgress {
     }
 }
 
-pub(crate) fn output_delta(event: OutputEvent) -> Result<Option<ChunkDelta>, ServingError> {
+/// One reasoning phase of a stream: whitespace-only deltas cannot start it, and
+/// once it has started every delta is emitted verbatim, so internal spacing
+/// survives exactly as it does in a non-streaming response.
+#[derive(Debug, Default)]
+pub(crate) struct EmittedReasoning {
+    started: bool,
+}
+
+impl EmittedReasoning {
+    /// Whether this delta is emitted, recording that reasoning has started.
+    pub(crate) fn admit(&mut self, delta: &str) -> bool {
+        self.started |= is_visible(delta);
+        self.started
+    }
+}
+
+pub(crate) fn output_delta(
+    event: OutputEvent,
+    reasoning: &mut EmittedReasoning,
+) -> Result<Option<ChunkDelta>, ServingError> {
     let index = |index: usize| {
         u32::try_from(index).map_err(|_| {
             ServingError::Internal("tool-call index exceeds the HTTP protocol range".into())
@@ -868,11 +887,15 @@ pub(crate) fn output_delta(event: OutputEvent) -> Result<Option<ChunkDelta>, Ser
             content: Some(Some(text)),
             ..ChunkDelta::default()
         },
-        OutputEvent::ReasoningDelta(text) if is_visible(&text) => ChunkDelta {
-            reasoning_content: Some(text),
-            ..ChunkDelta::default()
-        },
-        OutputEvent::ReasoningDelta(_) => return Ok(None),
+        OutputEvent::ReasoningDelta(text) => {
+            if !reasoning.admit(&text) {
+                return Ok(None);
+            }
+            ChunkDelta {
+                reasoning_content: Some(text),
+                ..ChunkDelta::default()
+            }
+        }
         OutputEvent::ToolCallStarted { index: call, id, name } => ChunkDelta {
             tool_calls: Some(vec![ChunkToolCall {
                 index: index(call)?,
@@ -1775,6 +1798,7 @@ async fn stream_chat(
 ) {
     let Frame { id, created, model } = frame;
     let mut pending = before.into_iter();
+    let mut reasoning = EmittedReasoning::default();
     loop {
         let event = match pending.next() {
             Some(event) => Some(event),
@@ -1800,7 +1824,7 @@ async fn stream_chat(
                     .then_some(snapshot)
                     .flatten()
                     .map(|snapshot| timing_values(&snapshot));
-                match output_delta(event) {
+                match output_delta(event, &mut reasoning) {
                     Ok(Some(delta)) => choice_chunk(&id, created, &model, delta, None, timings),
                     Ok(None) => continue,
                     Err(error) => {
